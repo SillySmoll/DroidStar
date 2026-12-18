@@ -18,6 +18,8 @@
 
 #include "tonedetect.h"
 #include <cmath>
+#include <utility>
+#include <algorithm>
 #include <cstring>
 #include <cstdlib>
 
