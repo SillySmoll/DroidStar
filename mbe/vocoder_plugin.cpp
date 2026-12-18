@@ -12,6 +12,7 @@
  * PERFORMANCE OF THIS SOFTWARE.
  */
 #define _USE_MATH_DEFINES
+#include "../dispatchflag.h"
 #include <stdio.h>
 #include <cstring>
 #include <cmath>
@@ -1070,6 +1071,24 @@ void encode_ambe(const IMBE_PARAM *imbe_param, int b[], mbe_parms*cur_mp, mbe_pa
 		memset(tmp, 0, 9);
 		memset(ambe, 0, 9);
 		encode_2450(pcm, tmp);
+
+		// DroidStar Dispatch: while dispatch audio plays, send steady single tones and
+		// DTMF / tone-set / call-progress pairs as AMBE+2 tone frames (exact frequency,
+		// flat level) instead of squeezing them through the speech model.
+		if(g_dispatch_tone_frame.load(std::memory_order_relaxed)){
+			const tonedetect::Result r = m_tone_det.analyze(pcm);
+			if(r.tone){
+				uint8_t bits[49];
+				tonedetect::build_bits(r.index, r.level, bits);
+				memset(tmp, 0, 9);
+				for(int i = 0; i < 49; ++i){
+					if(bits[i]) tmp[i / 8] |= (uint8_t)(1 << (7 - (i % 8)));
+				}
+			}
+		}
+		else{
+			m_tone_det.reset();
+		}
 		
 		for (unsigned int i = 0U; i < 12U; i++, MASK >>= 1) {
 			unsigned int n1 = i;
@@ -1231,6 +1250,20 @@ void encode_ambe(const IMBE_PARAM *imbe_param, int b[], mbe_parms*cur_mp, mbe_pa
 		}
 
 		mbe_processAmbe3600x2450Framef(m_audio_out_temp_buf, &m_errs2, m_err_str, ambe_fr, ambe_d,m_mbelibParms-> m_cur_mp, m_mbelibParms->m_prev_mp, m_mbelibParms->m_prev_mp_enhanced, 3);
+
+		// DroidStar Dispatch: mbelib recognises AMBE+2 tone frames but doesn't play them.
+		{
+			uint8_t bits[49], idx, lvl;
+			for(int i = 0; i < 49; ++i) bits[i] = (uint8_t)(ambe_d[i] & 1);
+			if(tonedetect::parse_bits(bits, idx, lvl)){
+				int16_t t[160];
+				m_tone_synth.render(idx, lvl, t);
+				for(int i = 0; i < 160; ++i) m_audio_out_temp_buf[i] = t[i] * 0.5f;
+			}
+			else{
+				m_tone_synth.reset();
+			}
+		}
 		processAudio();
 	}
 

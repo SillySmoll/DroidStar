@@ -15,6 +15,7 @@
 #ifndef VOCODER_PLUGIN_H
 #define VOCODER_PLUGIN_H
 
+#include "../tonedetect.h"
 #include <cinttypes>
 #include "imbe_vocoder/imbe_vocoder_api.h"
 #include "mbelib_parms.h"
@@ -33,6 +34,8 @@ public:
 	
 private:
 	imbe_vocoder vocoder;
+	tonedetect::Detector m_tone_det;   // DroidStar Dispatch: AMBE+2 tone frames
+	tonedetect::Synth m_tone_synth;
 	mbelibParms *m_mbelibParms;
     int m_errs2;
     char m_err_str[64];
