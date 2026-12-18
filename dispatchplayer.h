@@ -55,6 +55,7 @@ private:
 
 	QMutex m_mutex;
 	std::vector<int16_t> m_buf;
+	std::vector<uint32_t> m_plan;   // per 20 ms frame of m_buf: tone frame or speech
 	size_t m_pos = 0;
 	bool m_armed = false;
 };

@@ -100,16 +100,34 @@ static double fit(const double *x, const double *f, int nf, double *amp)
 }
 
 // Strongest spectral peak (Hann window), 140..3880 Hz, ignoring +-exclude_hz around exclude_f.
+static const int kGrid = 480;            // 140 Hz + k * 7.8125 Hz
+static double g_cos[kGrid][N], g_sin[kGrid][N];
+static bool g_tables = false;
+static void init_tables()
+{
+	if(g_tables) return;
+	for(int k = 0; k < kGrid; ++k){
+		const double w = 2 * PI * (140.0 + k * 7.8125) / FS;
+		for(int n = 0; n < N; ++n){
+			const double h = 0.5 - 0.5 * std::cos(2 * PI * (n + 0.5) / N);
+			g_cos[k][n] = h * std::cos(w * n);
+			g_sin[k][n] = h * std::sin(w * n);
+		}
+	}
+	g_tables = true;
+}
+
 static double peak(const double *x, double exclude_f = -1000, double exclude_hz = 0)
 {
-	double xw[N];
-	for(int n = 0; n < N; ++n) xw[n] = x[n] * (0.5 - 0.5 * std::cos(2 * PI * (n + 0.5) / N));
+	init_tables();
 	double best = 0, bf = 1000;
-	for(double f = 140; f <= 3880; f += 7.8125){
+	for(int k = 0; k < kGrid; ++k){
+		const double f = 140.0 + k * 7.8125;
+		if(f > 3880) break;
 		if(std::fabs(f - exclude_f) < exclude_hz) continue;
-		const double w = 2 * PI * f / FS;
 		double re = 0, im = 0;
-		for(int n = 0; n < N; ++n){ re += xw[n] * std::cos(w * n); im -= xw[n] * std::sin(w * n); }
+		const double *c = g_cos[k], *sn = g_sin[k];
+		for(int n = 0; n < N; ++n){ re += x[n] * c[n]; im += x[n] * sn[n]; }
 		const double p = re * re + im * im;
 		if(p > best){ best = p; bf = f; }
 	}
@@ -142,100 +160,158 @@ static int level_code(double amp, bool dual)
 	return l;
 }
 
-Result Detector::analyze(const int16_t *pcm)
+// Best explanation of one frame as tone(s). index < 0: not a clean tone.
+struct Cand {
+	int index = -1;
+	double amp = 0;   // per-tone amplitude
+	double fa = 0;    // estimated frequency (single tones)
+	bool dual = false;
+};
+
+static const double kPure = 0.93;        // dual tones
+static const double kPureSingle = 0.96;  // single tones (a voice's pitch can look like one)
+
+static int pair_index(double lo, double hi)
 {
-	Result r;
+	for(int i = 0; i < 16; ++i)
+		if(near(lo, kKeypadLow[kKeypadLowIndex[i]]) && near(hi, kKeypadHigh[kKeypadHighIndex[i]])) return 0x80 + i;
+	for(int i = 0; i < 16; ++i)
+		if(near(lo, kToneSetLow[kToneSetIndex[i][0]]) && near(hi, kToneSetHigh[kToneSetIndex[i][1]])) return 0x90 + i;
+	if(near(lo, 350) && near(hi, 440)) return 0xa0;
+	if(near(lo, 480) && near(hi, 620)) return 0xa2;
+	if(near(lo, 350) && near(hi, 490)) return 0xa3;
+	return -1;
+}
+
+static Cand analyze_frame(const int16_t *pcm)
+{
+	Cand c;
 	double x[N], mean = 0, e = 0;
 	for(int n = 0; n < N; ++n) mean += pcm[n];
 	mean /= N;
 	for(int n = 0; n < N; ++n){ x[n] = pcm[n] - mean; e += x[n] * x[n]; }
-	const double rms = std::sqrt(e / N);
-	if(rms < 700.0){ // below ~ -33 dBFS: too quiet for a tone frame (level 0 is ~ -21.6 dBFS peak)
-		m_prev_index = -1;
-		return r;
-	}
+	if(std::sqrt(e / N) < 700.0) return c;   // below ~ -33 dBFS
 
-	// One sinusoid
+	// Quick test on the coarse peaks before the expensive refinement: true tones already
+	// fit almost perfectly here, speech and noise don't.
 	double f1[1] = { peak(x) }, a1[1];
-	refine(x, f1, 1, 0, 12.0);
-	const double p1 = 1.0 - fit(x, f1, 1, a1) / e;
-
-	// Two sinusoids (dual tones, and the frame where a warble switches tone)
-	double res[N], amp[2];
+	double p1 = 1.0 - fit(x, f1, 1, a1) / e;
+	double res[N];
 	{
 		const double w = 2 * PI * f1[0] / FS;
 		double cs = 0, sn = 0, cc = 0, ss = 0, csn = 0;
-		for(int n = 0; n < N; ++n){ const double c = std::cos(w*n), s = std::sin(w*n); cs += c*x[n]; sn += s*x[n]; cc += c*c; ss += s*s; csn += c*s; }
+		for(int n = 0; n < N; ++n){ const double co = std::cos(w*n), si = std::sin(w*n); cs += co*x[n]; sn += si*x[n]; cc += co*co; ss += si*si; csn += co*si; }
 		const double det = cc * ss - csn * csn;
-		const double cc1 = (cs * ss - sn * csn) / det, ss1 = (sn * cc - cs * csn) / det;
-		for(int n = 0; n < N; ++n) res[n] = x[n] - cc1 * std::cos(w*n) - ss1 * std::sin(w*n);
+		const double k1 = (cs * ss - sn * csn) / det, k2 = (sn * cc - cs * csn) / det;
+		for(int n = 0; n < N; ++n) res[n] = x[n] - k1 * std::cos(w*n) - k2 * std::sin(w*n);
 	}
-	double f2[2] = { f1[0], peak(res, f1[0], 110.0) };
-	double p2 = 0;
-	if(std::fabs(f2[1] - f2[0]) > 60.0){
-		for(int round = 0; round < 2; ++round){ refine(x, f2, 2, 1, 12.0); refine(x, f2, 2, 0, 8.0); }
-		p2 = 1.0 - fit(x, f2, 2, amp) / e;
+	double f2[2] = { f1[0], peak(res, f1[0], 110.0) }, amp[2];
+	double p2 = 1.0 - fit(x, f2, 2, amp) / e;
+	if(p1 < 0.80 && p2 < 0.80) return c;
+
+	refine(x, f1, 1, 0, 12.0);
+	p1 = 1.0 - fit(x, f1, 1, a1) / e;
+	if(p1 >= kPureSingle){
+		// Voices always carry a 2nd harmonic (~15-20 dB down); a tone, even a clipped
+		// one, has next to none (< -45 dB). Reject anything with a real 2nd harmonic.
+		if(2.0 * f1[0] < 3900.0){
+			double fh[2] = { f1[0], 2.0 * f1[0] }, ah[2];
+			fit(x, fh, 2, ah);
+			if(ah[1] > ah[0] * 0.0316) return c;   // > -30 dB
+		}
+		c.index = (int)std::lround(f1[0] / 31.25);
+		if(c.index < kSingleFirst || c.index > kSingleLast){ c.index = -1; return c; }
+		c.amp = a1[0];
+		c.fa = f1[0];
+		return c;
+	}
+	for(int round = 0; round < 2; ++round){ refine(x, f2, 2, 1, 12.0); refine(x, f2, 2, 0, 8.0); }
+	p2 = 1.0 - fit(x, f2, 2, amp) / e;
+	if(p2 >= kPure){
+		const int idx = pair_index(std::fmin(f2[0], f2[1]), std::fmax(f2[0], f2[1]));
+		if(idx >= 0){
+			c.index = idx;
+			c.amp = 0.5 * (amp[0] + amp[1]);
+			c.dual = true;
+		}
+	}
+	return c;
+}
+
+std::vector<Result> plan(const int16_t *pcm, size_t samples)
+{
+	const size_t nf = samples / N;
+	std::vector<Cand> cand(nf);
+	for(size_t k = 0; k < nf; ++k) cand[k] = analyze_frame(pcm + k * N);
+
+	// Merge neighbouring single-tone estimates that wobble by one 31.25 Hz step.
+	for(size_t k = 1; k < nf; ++k){
+		Cand &a = cand[k - 1], &b = cand[k];
+		if(a.index >= 0 && b.index >= 0 && !a.dual && !b.dual && std::abs(a.index - b.index) == 1 && std::fabs(a.fa - b.fa) < 20.0)
+			b.index = a.index;
 	}
 
-	int index = -1;
-	double tone_amp = 0;
-	float fa = 0, fb = 0;
-	if(p1 >= 0.82){
-		index = (int)std::lround(f1[0] / 31.25);
-		tone_amp = a1[0];
-	}
-	else if(p2 >= 0.82){
-		const double lo = std::fmin(f2[0], f2[1]), hi = std::fmax(f2[0], f2[1]);
-		for(int i = 0; i < 16 && index < 0; ++i){
-			if(near(lo, kKeypadLow[kKeypadLowIndex[i]]) && near(hi, kKeypadHigh[kKeypadHighIndex[i]])) index = 0x80 + i;
-		}
-		for(int i = 0; i < 16 && index < 0; ++i){
-			if(near(lo, kToneSetLow[kToneSetIndex[i][0]]) && near(hi, kToneSetHigh[kToneSetIndex[i][1]])) index = 0x90 + i;
-		}
-		if(index < 0 && near(lo, 350) && near(hi, 440)) index = 0xa0;
-		if(index < 0 && near(lo, 480) && near(hi, 620)) index = 0xa2;
-		if(index < 0 && near(lo, 350) && near(hi, 490)) index = 0xa3;
-		if(index >= 0){
-			tone_amp = 0.5 * (amp[0] + amp[1]);
+	// Runs of the same tone; keep runs of >= 3 frames.
+	std::vector<int> idx(nf, -1);
+	std::vector<uint8_t> lvl(nf, 0);
+	size_t k = 0;
+	while(k < nf){
+		if(cand[k].index < 0){ ++k; continue; }
+		size_t e = k;
+		while(e + 1 < nf && cand[e + 1].index == cand[k].index) ++e;
+		const size_t len = e - k + 1;
+		bool keep;
+		if(cand[k].dual){
+			keep = len >= 3;                       // DTMF digits can be short
 		}
 		else{
-			// Not a known pair: a frame that straddles two tones. Keep the stronger one.
-			const int k = amp[0] >= amp[1] ? 0 : 1;
-			index = (int)std::lround(f2[k] / 31.25);
-			tone_amp = amp[k];
+			// A real tone holds its pitch (within ~0.1 Hz) and its level; a voice, even a flat
+			// synthetic one, drifts in pitch and swells and fades with every syllable.
+			// Judge the middle of the run so fade-in/fade-out frames don't count against it.
+			const size_t m0 = k + (len > 6 ? 1 : 0), m1 = e - (len > 6 ? 1 : 0);
+			double lo = 1e9, hi = -1e9, alo = 1e18, ahi = 0;
+			for(size_t j = m0; j <= m1; ++j){
+				lo = std::fmin(lo, cand[j].fa); hi = std::fmax(hi, cand[j].fa);
+				alo = std::fmin(alo, cand[j].amp); ahi = std::fmax(ahi, cand[j].amp);
+			}
+			const double level_spread_db = 20.0 * std::log10(ahi / std::fmax(alo, 1.0));
+			keep = len >= 5 && (hi - lo) <= 1.5 && level_spread_db <= 3.0;
+		}
+		if(keep){
+			// one flat level for the run: median amplitude
+			std::vector<double> a;
+			for(size_t j = k; j <= e; ++j) a.push_back(cand[j].amp);
+			std::nth_element(a.begin(), a.begin() + a.size() / 2, a.end());
+			const uint8_t l = (uint8_t)level_code(a[a.size() / 2], cand[k].dual);
+			for(size_t j = k; j <= e; ++j){ idx[j] = cand[k].index; lvl[j] = l; }
+		}
+		k = e + 1;
+	}
+
+	// Bridge 1-2 frame gaps between two kept runs (tone switching) with the earlier tone.
+	for(size_t j = 1; j + 1 < nf; ++j){
+		if(idx[j] >= 0 || idx[j - 1] < 0) continue;
+		size_t g = j;
+		while(g < nf && idx[g] < 0 && g - j < 3) ++g;
+		if(g < nf && idx[g] >= 0 && g - j <= 2){
+			for(size_t q = j; q < g; ++q){ idx[q] = idx[j - 1]; lvl[q] = lvl[j - 1]; }
+			j = g;
 		}
 	}
-	bool held_level = false;
-	if(index < 0 && m_prev_index >= 0 && rms > 3000.0 && p1 >= 0.30){
-		// A frame where the tone switches (warble step, end of a DTMF digit): hold the
-		// previous tone for these 20 ms instead of dropping out or guessing a blend.
-		index = m_prev_index;
-		held_level = true;
+
+	std::vector<Result> out(nf);
+	for(size_t j = 0; j < nf; ++j){
+		if(idx[j] < 0) continue;
+		Result &r = out[j];
+		r.tone = true;
+		r.index = (uint8_t)idx[j];
+		r.level = lvl[j];
+		float fa, fb;
+		index_freqs(r.index, fa, fb);
+		r.freq_a = fa;
+		r.freq_b = fb;
 	}
-	if(index < 0){
-		m_prev_index = -1;
-		return r;
-	}
-	if(index < 0x80){
-		// Hold the previous step when the estimate wobbles by one 31.25 Hz step.
-		if(m_prev_index >= kSingleFirst && m_prev_index <= kSingleLast && std::abs(index - m_prev_index) == 1){
-			const double fprev = m_prev_index * 31.25, f = (p1 >= 0.82 ? f1[0] : index * 31.25);
-			if(std::fabs(f - fprev) < 20.0) index = m_prev_index;
-		}
-		if(index < kSingleFirst || index > kSingleLast){
-			m_prev_index = -1;
-			return r;
-		}
-	}
-	m_prev_index = index;
-	index_freqs((uint8_t)index, fa, fb);
-	r.tone = true;
-	r.index = (uint8_t)index;
-	r.level = held_level ? m_prev_level : (uint8_t)level_code(tone_amp, fb > 0);
-	m_prev_level = r.level;
-	r.freq_a = fa;
-	r.freq_b = fb;
-	return r;
+	return out;
 }
 
 // ---------- frame bits ----------

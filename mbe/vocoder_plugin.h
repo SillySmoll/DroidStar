@@ -34,8 +34,7 @@ public:
 	
 private:
 	imbe_vocoder vocoder;
-	tonedetect::Detector m_tone_det;   // DroidStar Dispatch: AMBE+2 tone frames
-	tonedetect::Synth m_tone_synth;
+	tonedetect::Synth m_tone_synth;   // DroidStar Dispatch: plays AMBE+2 tone frames
 	mbelibParms *m_mbelibParms;
     int m_errs2;
     char m_err_str[64];

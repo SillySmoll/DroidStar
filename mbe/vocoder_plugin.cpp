@@ -1072,22 +1072,19 @@ void encode_ambe(const IMBE_PARAM *imbe_param, int b[], mbe_parms*cur_mp, mbe_pa
 		memset(ambe, 0, 9);
 		encode_2450(pcm, tmp);
 
-		// DroidStar Dispatch: while dispatch audio plays, send steady single tones and
-		// DTMF / tone-set / call-progress pairs as AMBE+2 tone frames (exact frequency,
-		// flat level) instead of squeezing them through the speech model.
+		// DroidStar Dispatch: steady tones in dispatch audio (found when the clip was loaded)
+		// go out as AMBE+2 tone frames: exact frequency, flat level. Everything else in the
+		// clip, e.g. a voice announcement after the tones, stays speech-encoded.
 		if(g_dispatch_tone_frame.load(std::memory_order_relaxed)){
-			const tonedetect::Result r = m_tone_det.analyze(pcm);
-			if(r.tone){
+			uint8_t idx, lvl;
+			if(tonedetect::unpack(g_dispatch_tone_plan.load(std::memory_order_relaxed), idx, lvl)){
 				uint8_t bits[49];
-				tonedetect::build_bits(r.index, r.level, bits);
+				tonedetect::build_bits(idx, lvl, bits);
 				memset(tmp, 0, 9);
 				for(int i = 0; i < 49; ++i){
 					if(bits[i]) tmp[i / 8] |= (uint8_t)(1 << (7 - (i % 8)));
 				}
 			}
-		}
-		else{
-			m_tone_det.reset();
 		}
 		
 		for (unsigned int i = 0U; i < 12U; i++, MASK >>= 1) {

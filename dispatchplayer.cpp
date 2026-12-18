@@ -19,6 +19,7 @@
 #include "dispatchplayer.h"
 #include "tonefile.h"
 #include "dispatchflag.h"
+#include "tonedetect.h"
 #include <QFile>
 #include <QUrl>
 #include <QAudioDecoder>
@@ -135,8 +136,18 @@ bool DispatchPlayer::load(const QString &path, float volume, int leadms, QString
 	std::vector<int16_t> buf((size_t)leadms * 8, 0);
 	buf.insert(buf.end(), pcm.begin(), pcm.end());
 
+	// Decide up front which 20 ms frames are steady tones (sent as AMBE+2 tone frames)
+	// and which are voice/other audio (sent through the speech encoder).
+	std::vector<uint32_t> plan;
+	{
+		const std::vector<tonedetect::Result> p = tonedetect::plan(buf.data(), buf.size());
+		plan.reserve(p.size());
+		for(const tonedetect::Result &r : p) plan.push_back(tonedetect::pack(r));
+	}
+
 	QMutexLocker l(&m_mutex);
 	m_buf.swap(buf);
+	m_plan.swap(plan);
 	m_pos = 0;
 	m_armed = false;
 	return true;
@@ -153,6 +164,7 @@ void DispatchPlayer::stop()
 {
 	QMutexLocker l(&m_mutex);
 	m_armed = false;
+	g_dispatch_tone_plan.store(0, std::memory_order_relaxed);
 	g_dispatch_tone_frame.store(false, std::memory_order_relaxed);
 }
 
@@ -174,9 +186,15 @@ bool DispatchPlayer::fill(int16_t *pcm, int n)
 	{
 		QMutexLocker l(&m_mutex);
 		if(!m_armed){
+			g_dispatch_tone_plan.store(0, std::memory_order_relaxed);
 			g_dispatch_tone_frame.store(false, std::memory_order_relaxed);
 			return false;
 		}
+		uint32_t tp = 0;
+		if(n == 160 && (m_pos % 160) == 0 && m_pos / 160 < m_plan.size()){
+			tp = m_plan[m_pos / 160];
+		}
+		g_dispatch_tone_plan.store(tp, std::memory_order_relaxed);
 		g_dispatch_tone_frame.store(true, std::memory_order_relaxed);
 		const size_t left = m_buf.size() - m_pos;
 		const size_t take = std::min<size_t>(left, (size_t)n);

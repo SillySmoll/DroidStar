@@ -20,6 +20,7 @@
 #define TONEDETECT_H
 
 #include <cstdint>
+#include <vector>
 
 // AMBE+2 (2450 bps, DMR) can carry tones as "tone frames": the exact frequency
 // (single tones in 31.25 Hz steps, or a DTMF / tone-set / call-progress pair) plus
@@ -37,15 +38,16 @@ struct Result {
 	float freq_b = 0;    // Hz, 0 for a single tone
 };
 
-class Detector {
-public:
-	// Analyse one 20 ms frame (160 samples, 8 kHz).
-	Result analyze(const int16_t *pcm);
-	void reset() { m_prev_index = -1; }
-private:
-	int m_prev_index = -1;
-	uint8_t m_prev_level = 0;
-};
+// Plan a whole buffer of 8 kHz audio in 20 ms frames (frame k = samples 160k..160k+159).
+// Looks at the full clip, so a frame is only sent as a tone if it belongs to a steady run
+// (>= 3 frames, >= 93 % of the frame's energy in the tone(s)); 1-2 frame gaps between tone
+// runs (a warble switching tone) are bridged, and each run gets one flat level.
+// Voice, music and noise stay as speech frames.
+std::vector<Result> plan(const int16_t *pcm, size_t samples);
+
+// Packs a Result into 32 bits for lock-free hand-over (0 = speech frame) and back.
+inline uint32_t pack(const Result &r) { return r.tone ? (0x80000000u | ((uint32_t)r.index << 8) | r.level) : 0u; }
+inline bool unpack(uint32_t v, uint8_t &index, uint8_t &level) { index = (uint8_t)(v >> 8); level = (uint8_t)v; return (v & 0x80000000u) != 0; }
 
 // Build the 49-bit frame (one bit per byte, frame bit 0 first; the order the
 // AMBE+2 2450 FEC packing and mbelib's ambe_d use).
