@@ -30,6 +30,9 @@
 // Plain C++ (no Qt) so it can be unit tested on its own.
 namespace tonedetect {
 
+// Look-ahead of the IMBE-based AMBE+2 speech encoder, in 20 ms frames (measured).
+const int kToneFrameDelay = 3;
+
 struct Result {
 	bool tone = false;   // true: send a tone frame
 	uint8_t index = 0;   // AMBE+2 tone index (5..122 single = index*31.25 Hz, 0x80.. keypad, 0x90.. tone set, 0xa0.. progress)

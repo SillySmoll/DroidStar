@@ -1084,6 +1084,10 @@ void encode_ambe(const IMBE_PARAM *imbe_param, int b[], mbe_parms*cur_mp, mbe_pa
 				for(int i = 0; i < 49; ++i){
 					if(bits[i]) tmp[i / 8] |= (uint8_t)(1 << (7 - (i % 8)));
 				}
+				// Decoders reset their voice prediction after a tone frame (mbelib:
+				// mbe_initMbeParms; DVSI-style decoders likewise). Do the same here, or the
+				// first voice frames after the tones decode at the wrong (near-silent) level.
+				mbe_initMbeParms(m_mbelibParms->m_cur_mp, m_mbelibParms->m_prev_mp, m_mbelibParms->m_prev_mp_enhanced);
 			}
 		}
 		

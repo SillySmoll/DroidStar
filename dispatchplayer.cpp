@@ -138,12 +138,16 @@ bool DispatchPlayer::load(const QString &path, float volume, int leadms, QString
 
 	// Decide up front which 20 ms frames are steady tones (sent as AMBE+2 tone frames)
 	// and which are voice/other audio (sent through the speech encoder).
-	std::vector<uint32_t> plan;
+	// The speech encoder runs kToneFrameDelay frames behind its input; tone frames are
+	// delayed by the same amount so both line up (no garbled tone tail, no lost voice
+	// start), and the clip gets that much extra silence so the last frames still go out.
+	std::vector<uint32_t> plan(tonedetect::kToneFrameDelay, 0u);
 	{
 		const std::vector<tonedetect::Result> p = tonedetect::plan(buf.data(), buf.size());
-		plan.reserve(p.size());
+		plan.reserve(p.size() + tonedetect::kToneFrameDelay);
 		for(const tonedetect::Result &r : p) plan.push_back(tonedetect::pack(r));
 	}
+	buf.resize(buf.size() + 160 * tonedetect::kToneFrameDelay, 0);
 
 	QMutexLocker l(&m_mutex);
 	m_buf.swap(buf);
